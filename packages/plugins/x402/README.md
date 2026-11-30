@@ -269,7 +269,11 @@ payment for the retried call from the hash of the published send. Neither
 signs nor holds a key: the wallet signs and publishes the send.
 
 ```typescript
-import { planNanoPayment, nanoPaymentPayload } from "@xmcp-dev/x402";
+import {
+  planNanoPayment,
+  nanoPaymentPayload,
+  retryUnconfirmedNanoPayment,
+} from "@xmcp-dev/x402";
 
 const unpaid = await client.callTool({ name: "word-count", arguments });
 const plan = await planNanoPayment(unpaid, {
@@ -280,13 +284,27 @@ const plan = await planNanoPayment(unpaid, {
 // Send exactly plan.amountRaw to plan.payTo. When the offer is bound to an
 // order, plan.representative is the representative the send block must carry.
 const blockHash = await wallet.send(plan); // your wallet
+const payment = nanoPaymentPayload(plan, blockHash);
 
-await client.callTool({
-  name: "word-count",
-  arguments,
-  _meta: { "x402/payment": nanoPaymentPayload(plan, blockHash) },
-});
+// Many wallets return the hash before the node confirms the send. While the
+// server answers that the block is not confirmed yet, the same payment is
+// sent again after a short, bounded backoff.
+const result = await retryUnconfirmedNanoPayment(() =>
+  client.callTool({
+    name: "word-count",
+    arguments,
+    _meta: { "x402/payment": payment },
+  }),
+);
 ```
+
+Once the wallet has sent, never plan and pay again because the retried call
+got a 402. The XNO has already left the payer's account: while
+`isNanoPaymentPending(result)` is true the block may still confirm, so retry
+the same `payment` later. The 402 for a block that is not confirmed yet keeps
+the `orderId` of the payment, so a bound send still matches its order. Plan a
+new payment only after a 402 for a different reason, such as an amount or
+order the server refused.
 
 An offer is refused before anything is sent when it has no `exact` entry on
 `nano`, its `payTo` fails the `nano_` checksum or is not in `allowedPayees`,

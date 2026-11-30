@@ -8,9 +8,11 @@ import {
 } from "../src/nano.js";
 import type { PlanNanoPaymentOptions } from "../src/nano-payer.js";
 import {
+  isNanoPaymentPending,
   nanoPaymentPayload,
   payment,
   planNanoPayment,
+  retryUnconfirmedNanoPayment,
   x402Provider,
 } from "../src/index.js";
 import { x402Registry } from "../src/registry.js";
@@ -317,4 +319,159 @@ test("nanoPaymentPayload needs a 64 hex character block hash", async () => {
   const plan = await planNanoPayment(offer({}), { maxAmountRaw: CAP_RAW });
   assert.throws(() => nanoPaymentPayload(plan, "ABC"), /64 hex/);
   assert.throws(() => nanoPaymentPayload(plan, "G".repeat(64)), /64 hex/);
+});
+
+test("a plain-text tool result is no offer, not a JSON error", async () => {
+  const cap: PlanNanoPaymentOptions = { maxAmountRaw: CAP_RAW };
+  await assert.rejects(planNanoPayment("word count: 3", cap), /no accepts/);
+  await assert.rejects(
+    planNanoPayment(
+      { content: [{ type: "text", text: "word count: 3" }] },
+      cap
+    ),
+    /no accepts/
+  );
+  assert.equal(isNanoPaymentPending("word count: 3"), false);
+  assert.equal(
+    isNanoPaymentPending({ content: [{ type: "text", text: "{" }] }),
+    false
+  );
+});
+
+/**
+ * A provider whose node holds one send block, which it reports unconfirmed
+ * for the first `unconfirmedReads` reads of that block
+ */
+function slowNodeProvider(unconfirmedReads: number) {
+  let rpc: NanoRpc = async () => ({ error: "Block not found" });
+  let reads = 0;
+  const middleware = x402Provider({
+    wallet: EVM_WALLET,
+    nano: {
+      wallet: WALLET,
+      x402Version: 2,
+      requireBinding: true,
+      rpc: async (body) => rpc(body),
+    },
+  });
+  return {
+    middleware,
+    publish(block: Parameters<typeof mockRpc>[0]) {
+      const confirmedRpc = mockRpc(block);
+      rpc = async (body) => {
+        const answer = (await confirmedRpc(body)) as Record<string, unknown>;
+        if (body.hash !== block.hash) return answer;
+        reads += 1;
+        return reads <= unconfirmedReads
+          ? { ...answer, confirmed: "false" }
+          : answer;
+      };
+    },
+  };
+}
+
+/** The payer flow of the README, with a wallet that counts its sends */
+async function payOnce(
+  server: ReturnType<typeof slowNodeProvider>,
+  maxRetries?: number
+) {
+  const unpaid = await callTool(server.middleware, "nano-payer-tool");
+  const plan = await planNanoPayment(unpaid.body.result, {
+    maxAmountRaw: CAP_RAW,
+    allowedPayees: [WALLET],
+  });
+
+  let sends = 0;
+  const wallet = {
+    async send(planned: typeof plan) {
+      sends += 1;
+      const block = {
+        hash: newHash(),
+        previous: newHash(),
+        representative: planned.representative!,
+        link: planned.payTo,
+        amount: planned.amountRaw,
+      };
+      server.publish(block);
+      return block.hash;
+    },
+  };
+  const meta = nanoPaymentPayload(plan, await wallet.send(plan));
+
+  const answers: Awaited<ReturnType<typeof callTool>>[] = [];
+  const waits: number[] = [];
+  const result = await retryUnconfirmedNanoPayment(
+    async () => {
+      const answer = await callTool(server.middleware, "nano-payer-tool", meta);
+      answers.push(answer);
+      return answer.body.result;
+    },
+    {
+      maxRetries,
+      wait: async (attempt) => {
+        waits.push(attempt);
+      },
+    }
+  );
+  return { plan, meta, sends: () => sends, answers, waits, result };
+}
+
+test("a payment answered 'not confirmed' is resent as it is, never paid again", async () => {
+  const server = slowNodeProvider(1);
+  const { plan, sends, answers, waits } = await payOnce(server);
+
+  assert.equal(sends(), 1);
+  assert.deepEqual(waits, [1]);
+  assert.equal(answers.length, 2);
+
+  // The first answer is a 402 that keeps the order the block was bound to
+  const pending = answers[0].body.result;
+  assert.equal(answers[0].nextCalled, false);
+  assert.match(pending.structuredContent.error, /not confirmed/);
+  assert.equal(isNanoPaymentPending(pending), true);
+  assert.equal(
+    pending.structuredContent.accepts[0].extra.orderId,
+    plan.orderId
+  );
+
+  // The same payment is accepted once the block confirms
+  assert.equal(answers[1].nextCalled, true);
+});
+
+test("a block that never confirms is resent a bounded number of times", async () => {
+  const server = slowNodeProvider(Infinity);
+  const { sends, answers, waits, result } = await payOnce(server, 3);
+
+  assert.equal(sends(), 1);
+  assert.deepEqual(waits, [1, 2, 3]);
+  assert.equal(answers.length, 4);
+  assert.ok(answers.every((answer) => !answer.nextCalled));
+  assert.equal(isNanoPaymentPending(result), true);
+});
+
+test("a payment refused for another reason gets a new order", async () => {
+  const server = slowNodeProvider(0);
+  const { plan, meta } = await payOnce(server);
+  const replay = await callTool(server.middleware, "nano-payer-tool", meta);
+  const refused = replay.body.result;
+  assert.match(refused.structuredContent.error, /already/i);
+  assert.equal(isNanoPaymentPending(refused), false);
+  assert.notEqual(
+    refused.structuredContent.accepts[0].extra.orderId,
+    plan.orderId
+  );
+});
+
+test("a block the node has not seen yet counts as pending", () => {
+  assert.equal(
+    isNanoPaymentPending({
+      ...offer({}),
+      error: "Nano RPC error: Block not found",
+    }),
+    true
+  );
+  assert.equal(
+    isNanoPaymentPending({ ...offer({}), error: "Nano RPC error: timeout" }),
+    false
+  );
 });

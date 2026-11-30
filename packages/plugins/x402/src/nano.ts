@@ -474,6 +474,23 @@ export function nanoBlockNotConfirmedError(blockHash: string): string {
   return `Nano block ${blockHash} was published but is not confirmed yet; it may still confirm, so retry with payload.blockHash ${blockHash} instead of paying again`;
 }
 
+const PUBLISHED_NOT_CONFIRMED_PATTERN =
+  /^Nano block [0-9A-F]{64} was published but is not confirmed yet;/;
+
+/**
+ * Whether a rejected Nano payment may still be accepted as it is: its block
+ * is not confirmed yet, or the node has not seen it yet. The payer's funds
+ * may already have left its account, so the same payment is sent again
+ * instead of a new one.
+ */
+export function isNanoNotConfirmedError(error: unknown): boolean {
+  return (
+    typeof error === "string" &&
+    (NOT_YET_CONFIRMED.has(error) ||
+      PUBLISHED_NOT_CONFIRMED_PATTERN.test(error))
+  );
+}
+
 /**
  * Accept a payment sent as a signed send block instead of a block hash, as
  * the x402 Nano exact scheme's clients do. The block is checked before

@@ -18,6 +18,7 @@ import { getToolContext } from "./context.js";
 import {
   NANO_BINDING_V1,
   createNanoRpc,
+  isNanoNotConfirmedError,
   isValidNanoOrderId,
   newNanoOrderId,
   publishNanoPayment,
@@ -124,18 +125,25 @@ function offerUsesV2Format(): boolean {
 
 /**
  * Create the 402 Payment Required response body. Without `useV2Format`, the
- * version comes from `offerUsesV2Format`.
+ * version comes from `offerUsesV2Format`. `orderId` keeps the order of a
+ * bound Nano payment that may still confirm, so the payer retries the same
+ * payment instead of paying a new order.
  */
 export function createPaymentRequiredResponse(
   error?: string,
-  useV2Format?: boolean
+  useV2Format?: boolean,
+  orderId?: string
 ) {
   const v2 = useV2Format ?? offerUsesV2Format();
   const requirements = createPaymentRequirements(v2);
 
-  // Each offer that requires a bound Nano payment carries a fresh order id
+  // Each offer that requires a bound Nano payment carries a fresh order id,
+  // unless it answers a payment of that order that is not confirmed yet
   if (requirements.extra.binding === NANO_BINDING_V1) {
-    requirements.extra = { ...requirements.extra, orderId: newNanoOrderId() };
+    requirements.extra = {
+      ...requirements.extra,
+      orderId: isValidNanoOrderId(orderId) ? orderId : newNanoOrderId(),
+    };
   }
 
   // An x402 v2 Nano offer names the resource at the top level, where v2
@@ -168,6 +176,8 @@ type VerificationResult = {
   payload?: PaymentPayload;
   requirements?: PaymentRequirements;
   isV2Format?: boolean;
+  /** Order of a Nano payment that is not confirmed yet, kept in the new 402 */
+  orderId?: string;
   /** Frees a locally claimed payment so it can be retried, e.g. when the tool fails */
   release?: () => void;
 };
@@ -294,7 +304,19 @@ async function verifyNano(
   log(config.debug ?? false, "Nano verification result:", result);
 
   if (!result.valid) {
-    return { valid: false, error: result.error, isV2Format };
+    // The block may still confirm: the payer resends this payment, so the
+    // 402 keeps its order instead of offering a new one to pay
+    const paidOrderId = nanoPayload?.orderId;
+    const pendingOrderId =
+      isNanoNotConfirmedError(result.error) && isValidNanoOrderId(paidOrderId)
+        ? paidOrderId
+        : undefined;
+    return {
+      valid: false,
+      error: result.error,
+      isV2Format,
+      ...(pendingOrderId !== undefined ? { orderId: pendingOrderId } : {}),
+    };
   }
 
   return {

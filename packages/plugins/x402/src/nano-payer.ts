@@ -16,6 +16,7 @@
 import { NANO_NETWORK_ID } from "./constants.js";
 import {
   NANO_BINDING_V1,
+  isNanoNotConfirmedError,
   isValidNanoAddress,
   isValidNanoOrderId,
   nanoOrderCommitment,
@@ -65,16 +66,25 @@ function parseRaw(value: unknown, name: string): bigint {
   return raw;
 }
 
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The 402 offer from what a paid tool returned: the offer itself, the JSON
  * text of it, or the `tools/call` result carrying it in `structuredContent`
- * or in its first text content
+ * or in its first text content. Anything else, such as a plain-text tool
+ * result, is no offer (`null`).
  */
 function readOffer(
   paymentRequired: unknown
-): Record<string, unknown> & { accepts: unknown[] } {
+): (Record<string, unknown> & { accepts: unknown[] }) | null {
   let value = paymentRequired;
-  if (typeof value === "string") value = JSON.parse(value);
+  if (typeof value === "string") value = parseJson(value);
   if (isRecord(value) && !Array.isArray(value.accepts)) {
     if (isRecord(value.structuredContent)) {
       value = value.structuredContent;
@@ -85,12 +95,10 @@ function readOffer(
           item.type === "text" &&
           typeof item.text === "string"
       );
-      if (text) value = JSON.parse(text.text);
+      if (text) value = parseJson(text.text);
     }
   }
-  if (!isRecord(value) || !Array.isArray(value.accepts)) {
-    throw new Error("Not an x402 offer: no accepts list");
-  }
+  if (!isRecord(value) || !Array.isArray(value.accepts)) return null;
   return value as Record<string, unknown> & { accepts: unknown[] };
 }
 
@@ -105,6 +113,7 @@ export async function planNanoPayment(
   options: PlanNanoPaymentOptions
 ): Promise<NanoPaymentPlan> {
   const offer = readOffer(paymentRequired);
+  if (!offer) throw new Error("Not an x402 offer: no accepts list");
   const maxAmount = parseRaw(options.maxAmountRaw, "maxAmountRaw");
   const x402Version = offer.x402Version === 2 ? 2 : 1;
 
@@ -189,4 +198,59 @@ export function nanoPaymentPayload(
     network: plan.accepted.network,
     payload,
   };
+}
+
+/**
+ * Pauses before each resend of a Nano payment that is not confirmed yet.
+ * Nano blocks usually confirm in well under a second; doubling from 500 ms
+ * gives a slow network about 15 seconds before the caller gets the 402 back.
+ */
+export const NANO_UNCONFIRMED_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000];
+
+export interface RetryUnconfirmedNanoPaymentOptions {
+  /** Pause before resend `attempt` (1, 2, ...); defaults to the delays above */
+  wait?: (attempt: number) => Promise<void>;
+  /** Most resends after the first call; defaults to one per delay above */
+  maxRetries?: number;
+}
+
+/**
+ * Whether a `tools/call` result is a 402 for a Nano payment that may still be
+ * accepted as it is: its block is not confirmed yet, or the node has not
+ * seen it yet. Such a payment must be sent again, never paid again.
+ */
+export function isNanoPaymentPending(result: unknown): boolean {
+  const offer = readOffer(result);
+  return offer !== null && isNanoNotConfirmedError(offer.error);
+}
+
+/**
+ * Make a paid call and, while the server answers that the Nano block is not
+ * confirmed yet, make the same call again after a short, bounded backoff.
+ * `call` must resend the same payment (same block, same `orderId`): the
+ * payer's XNO has already left its account, so planning and paying a new
+ * offer here would pay twice. Returns the last result, which is still a 402
+ * when the block did not confirm in time; retry that same payment later.
+ */
+export async function retryUnconfirmedNanoPayment<T>(
+  call: () => Promise<T>,
+  options: RetryUnconfirmedNanoPaymentOptions = {}
+): Promise<T> {
+  const maxRetries =
+    options.maxRetries ?? NANO_UNCONFIRMED_RETRY_DELAYS_MS.length;
+  const wait =
+    options.wait ??
+    ((attempt: number) => {
+      const index = Math.min(attempt, NANO_UNCONFIRMED_RETRY_DELAYS_MS.length);
+      const delay = NANO_UNCONFIRMED_RETRY_DELAYS_MS[index - 1];
+      return new Promise<void>((resolve) => setTimeout(resolve, delay));
+    });
+
+  let result = await call();
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    if (!isNanoPaymentPending(result)) return result;
+    await wait(attempt);
+    result = await call();
+  }
+  return result;
 }

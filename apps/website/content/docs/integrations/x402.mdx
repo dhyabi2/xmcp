@@ -271,7 +271,7 @@ A block that is already on the ledger is not published again; it is verified by 
   The node behind `nano.rpc` must allow the `process` action. Public RPC endpoints often restrict it, and the call is then refused with `Nano node did not publish the block`. Payments sent as `payload.blockHash` only need `block_info`.
 </Callout>
 
-If the block was published but the node has not confirmed it in time, the call gets a 402 whose `error` names the block hash and says it may still confirm. The payer's XNO has already left its account, so a client should retry with that hash as `payload.blockHash` (or the same block, and the same `orderId` when `requireBinding` is on) instead of signing a new block and paying again.
+If the block was published but the node has not confirmed it in time, the call gets a 402 whose `error` names the block hash and says it may still confirm. The payer's XNO has already left its account, so a client should retry with that hash as `payload.blockHash` (or the same block, and the same `orderId` when `requireBinding` is on) instead of signing a new block and paying again. The same goes for a `payload.blockHash` payment the node reports as not confirmed. The 402 for a payment that is not confirmed yet keeps the `orderId` the payment named, so the retried payment still matches its order; `retryUnconfirmedNanoPayment` from `@xmcp-dev/x402` resends the same payment with a short, bounded backoff.
 
 ### Keeping claims across restarts
 

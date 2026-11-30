@@ -115,7 +115,8 @@ function x402Middleware(config: X402Config): RequestHandler {
           res,
           req,
           verification.error,
-          verification.isV2Format
+          verification.isV2Format,
+          verification.orderId
         );
         return;
       }
@@ -201,10 +202,15 @@ function sendPaymentRequired(
   res: Response,
   req: Request,
   error?: string,
-  isV2Format?: boolean
+  isV2Format?: boolean,
+  orderId?: string
 ): void {
   // Without a payment of a known version, the configured offer version applies
-  const paymentRequired = createPaymentRequiredResponse(error, isV2Format);
+  const paymentRequired = createPaymentRequiredResponse(
+    error,
+    isV2Format,
+    orderId
+  );
 
   res.status(200).json({
     jsonrpc: "2.0",
